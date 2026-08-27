@@ -517,12 +517,40 @@ class DepthRMSNorm(nn.Module):
     """Parameter-free RMS normalization over the hidden dimension."""
 
     def __init__(self, eps: float = 1e-6) -> None:
+        # Stage 1/3: initialize the module.
         super().__init__()
+
+        # Prevent division by zero and numerical instability when the RMS is near zero.
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        # Assume the input has shape [..., D]:
+        #   D = hidden size
+        #   ... can contain arbitrary leading dimensions such as [B, T] or [N, B, T]
+        #
+        # x.pow(2)
+        #   Squares every element without changing the shape.
+        #
+        # mean(dim=-1, keepdim=True)
+        #   Averages only over the final hidden dimension D:
+        #   [..., D] -> [..., 1]
+        #
+        # + eps
+        #   Keeps the denominator nonzero.
+        #
+        # rsqrt(z) = 1 / sqrt(z)
+        #   Produces the inverse RMS for each vector.
+        rms_inverse = torch.rsqrt(
+            x.pow(2).mean(
+                dim=-1,
+                keepdim=True,
+            )
+            + self.eps
+        )
 
+        # Broadcast the inverse RMS across each [D] vector:
+        # [..., D] * [..., 1] -> [..., D]
+        return x * rms_inverse
     
 class BlockAttentionResidual(nn.Module):
     """Learned aggregation of representations collected across transformer depth."""
