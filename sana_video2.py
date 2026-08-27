@@ -379,8 +379,10 @@ class SanaVideo2Block(nn.Module):
         drop_path: float = 0.0,
         qk_norm: bool = True,
         cross_norm: bool = True,
+        use_cross_attention: bool = True,
     ) -> None:
         super().__init__()
+        self.use_cross_attention = use_cross_attention
         self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         if attention == "linear":
             self.attn = GatedLinearAttention(hidden_size, linear_head_dim, qk_norm=qk_norm)
@@ -389,7 +391,8 @@ class SanaVideo2Block(nn.Module):
         else:
             raise ValueError(f"Unsupported attention type: {attention!r}.")
 
-        self.cross_attn = MultiHeadCrossAttention(hidden_size, num_heads, qk_norm=cross_norm)
+        if self.use_cross_attention:
+            self.cross_attn = MultiHeadCrossAttention(hidden_size, num_heads, qk_norm=cross_norm)
         self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.mlp = SwiGLU(
             in_features=hidden_size,
@@ -442,7 +445,8 @@ class SanaVideo2Block(nn.Module):
         if t.ndim <= 2:
             attn_input = t2i_modulate(self.norm1(x), shift_msa, scale_msa)
             x = x + self.drop_path(gate_msa * self.attn(attn_input, HW=THW, rotary_emb=rotary_emb))
-            x = x + self.cross_attn(x, y, mask=mask)
+            if self.use_cross_attention:
+                x = x + self.cross_attn(x, y, mask=mask)
             mlp_input = t2i_modulate(self.norm2(x), shift_mlp, scale_mlp)
             x = x + self.drop_path(gate_mlp * self.mlp(mlp_input, HW=THW))
             return x
@@ -453,7 +457,8 @@ class SanaVideo2Block(nn.Module):
         attn_delta = self.attn(attn_input, HW=THW, rotary_emb=rotary_emb)
         attn_delta = (gate_msa * attn_delta.reshape(batch, token_groups, -1, channels)).reshape(batch, tokens, channels)
         x = x + self.drop_path(attn_delta)
-        x = x + self.cross_attn(x, y, mask=mask)
+        if self.use_cross_attention:
+            x = x + self.cross_attn(x, y, mask=mask)
 
         grouped = self.norm2(x).reshape(batch, token_groups, -1, channels)
         mlp_input = t2i_modulate(grouped, shift_mlp, scale_mlp).reshape(batch, tokens, channels)
@@ -487,8 +492,9 @@ class SanaVideo2Block(nn.Module):
                 (gate_msa * attn_delta.reshape(batch, token_groups, -1, channels)).reshape(batch, tokens, channels)
             )
 
-        cross_delta = self.cross_attn(hidden + attn_delta, y, mask=mask)
-        return attn_delta + cross_delta
+        if self.use_cross_attention:
+            attn_delta = attn_delta + self.cross_attn(hidden + attn_delta, y, mask=mask)
+        return attn_delta
 
     def forward_mlp_sublayer(
         self,
@@ -694,6 +700,7 @@ class SanaVideo2AttentionResidual(nn.Module):
         drop_path_rates: Optional[list[float]] = None,
         qk_norm: bool = True,
         cross_norm: bool = True,
+        use_cross_attention: bool = True,
         f: int = 0,
         h: int = 0,
         w: int = 0,
@@ -728,6 +735,7 @@ class SanaVideo2AttentionResidual(nn.Module):
                     drop_path=rates[index],
                     qk_norm=qk_norm,
                     cross_norm=cross_norm,
+                    use_cross_attention=use_cross_attention,
                 )
                 for index in range(depth)
             ]
