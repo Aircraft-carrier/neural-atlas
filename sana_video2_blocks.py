@@ -16,30 +16,31 @@
 
 """Production transformer blocks used by Sana-Video 2.0."""
 
-from typing import Optional
+from typing import Optional, Type
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 def drop_path(x, drop_prob: float = 0., training: bool = False, scale_by_keep: bool = True):
-    """Drop paths (Stochastic Depth) per sample (when applied in main path of residual blocks).
-
-    This is the same as the DropConnect impl I created for EfficientNet, etc networks, however,
-    the original name is misleading as 'Drop Connect' is a different form of dropout in a separate paper...
-    See discussion: https://github.com/tensorflow/tpu/issues/494#issuecomment-532968956 ... I've opted for
-    changing the layer and argument names to 'drop path' rather than mix DropConnect as a layer name and use
-    'survival rate' as the argument.
-
-    """
     if drop_prob == 0. or not training:
         return x
     keep_prob = 1 - drop_prob
-    shape = (x.shape[0],) + (1,) * (x.ndim - 1)  # work with diff dim tensors, not just 2D ConvNets
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
     random_tensor = x.new_empty(shape).bernoulli_(keep_prob)
     if keep_prob > 0.0 and scale_by_keep:
         random_tensor.div_(keep_prob)
     return x * random_tensor
+
+
+class DropPath(nn.Module):
+    def __init__(self, drop_prob: float = 0.0, scale_by_keep: bool = True) -> None:
+        super().__init__()
+        self.drop_prob = drop_prob
+        self.scale_by_keep = scale_by_keep
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return drop_path(x, self.drop_prob, self.training, self.scale_by_keep)
 
 def _apply_rope_channel_first(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
     """Apply complex RoPE to a ``(B, heads, dim, tokens)`` tensor."""
@@ -55,43 +56,8 @@ def _apply_rope_token_first(hidden_states: torch.Tensor, freqs: torch.Tensor) ->
 def t2i_modulate(x, shift, scale):
     return x * (1 + scale) + shift
 
-@torch.fx.wrap
-@register_notrace_function
-def maybe_add_mask(scores: torch.Tensor, attn_mask: Optional[torch.Tensor] = None):
-    return scores if attn_mask is None else scores + attn_mask
-
-
-@torch.fx.wrap
-@register_notrace_function
-def resolve_self_attn_mask(
-        seq_len: int,
-        attn: torch.Tensor,
-        attn_mask: Optional[torch.Tensor] = None,
-        is_causal: bool = False,
-) -> Optional[torch.Tensor]:
-    # Build additive bias matching SDPA semantics for self-attention
-    # is_causal and attn_mask are mutually exclusive (is_causal takes precedence)
-    if is_causal:
-        attn_bias = attn.new_full((seq_len, seq_len), float('-inf')).triu_(1)
-    elif attn_mask is None:
-        attn_bias = None
-    elif attn_mask.dtype == torch.bool:
-        attn_bias = torch.zeros_like(attn_mask, dtype=attn.dtype)
-        attn_bias.masked_fill_(~attn_mask, float('-inf'))
-    else:
-        attn_bias = attn_mask
-    return attn_bias
-
-
 class Attention(nn.Module):
-    """Standard Multi-head Self Attention module with QKV projection.
-
-    This module implements the standard multi-head attention mechanism used in transformers.
-    It supports both the fused attention implementation (scaled_dot_product_attention) for
-    efficiency when available, and a manual implementation otherwise. The module includes
-    options for QK normalization, attention dropout, and projection dropout.
-    """
-    fused_attn: Final[bool]
+    """Multi-head self-attention backed by PyTorch scaled dot-product attention."""
 
     def __init__(
             self,
@@ -110,22 +76,6 @@ class Attention(nn.Module):
             device=None,
             dtype=None,
     ) -> None:
-        """Initialize the Attention module.
-
-        Args:
-            dim: Input dimension of the token embeddings.
-            num_heads: Number of attention heads.
-            attn_head_dim: Dimension of each attention head. If None, computed as dim // num_heads.
-            dim_out: Output dimension. If None, same as dim.
-            qkv_bias: Whether to use bias in the query, key, value projections.
-            qk_norm: Whether to apply normalization to query and key vectors.
-            scale_norm: Whether to apply normalization to attention output before projection.
-            proj_bias: Whether to use bias in the output projection.
-            gated: Apply an elementwise sigmoid gate to the attention output (anti attention-sink, GenLIP-style).
-            attn_drop: Dropout rate applied to the attention weights.
-            proj_drop: Dropout rate applied after the output projection.
-            norm_layer: Normalization layer constructor for QK normalization if enabled.
-        """
         super().__init__()
         dd = {'device': device, 'dtype': dtype}
         dim_out = dim_out or dim
@@ -139,9 +89,6 @@ class Attention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.attn_dim = num_heads * head_dim
-        self.scale = head_dim ** -0.5
-        self.fused_attn = use_fused_attn()
-
         self.qkv = nn.Linear(dim, self.attn_dim * 3, bias=qkv_bias, **dd)
         self.q_norm = norm_layer(head_dim, **dd) if qk_norm else nn.Identity()
         self.k_norm = norm_layer(head_dim, **dd) if qk_norm else nn.Identity()
@@ -163,21 +110,14 @@ class Attention(nn.Module):
         q, k, v = qkv.unbind(0)
         q, k = self.q_norm(q), self.k_norm(k)
 
-        if self.fused_attn:
-            x = F.scaled_dot_product_attention(
-                q, k, v,
-                attn_mask=attn_mask,
-                dropout_p=self.attn_drop.p if self.training else 0.,
-                is_causal=is_causal,
-            )
-        else:
-            q = q * self.scale
-            attn = q @ k.transpose(-2, -1)
-            attn_bias = resolve_self_attn_mask(N, attn, attn_mask, is_causal)
-            attn = maybe_add_mask(attn, attn_bias)
-            attn = attn.softmax(dim=-1)
-            attn = self.attn_drop(attn)
-            x = attn @ v
+        x = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.attn_drop.p if self.training else 0.0,
+            is_causal=is_causal,
+        )
 
         x = x.transpose(1, 2).reshape(B, N, self.attn_dim)
         x = self.norm(x)
@@ -189,49 +129,15 @@ class Attention(nn.Module):
     
 class RMSNorm(torch.nn.Module):
     def __init__(self, dim: int, scale_factor=1.0, eps: float = 1e-6, norm_dim: int = -1):
-        """
-            Initialize the RMSNorm normalization layer.
-
-        Args:
-            dim (int): The dimension of the input tensor.
-            eps (float, optional): A small value added to the denominator for numerical stability. Default is 1e-6.
-            norm_dim (int, optional): The dimension to normalize over. Default is -1 (last dimension).
-
-        Attributes:
-            eps (float): A small value added to the denominator for numerical stability.
-            weight (nn.Parameter): Learnable scaling parameter.
-            norm_dim (int): The dimension to normalize over.
-
-        """
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim) * scale_factor)
         self.norm_dim = norm_dim
 
     def _norm(self, x):
-        """
-        Apply the RMSNorm normalization to the input tensor.
-
-        Args:
-            x (torch.Tensor): The input tensor.
-
-        Returns:
-            torch.Tensor: The normalized tensor.
-
-        """
         return x * torch.rsqrt(x.pow(2).mean(self.norm_dim, keepdim=True) + self.eps)
 
     def forward(self, x):
-        """
-        Forward pass through the RMSNorm layer.
-
-        Args:
-            x (torch.Tensor): The input tensor.
-
-        Returns:
-            torch.Tensor: The output tensor after applying RMSNorm.
-
-        """
         ndim = x.dim()
         weight_shape = [1] * ndim
         weight_shape[self.norm_dim] = -1
@@ -247,7 +153,6 @@ class MultiHeadCrossAttention(nn.Module):
         attn_drop=0.0,
         proj_drop=0.0,
         qk_norm=False,
-        use_xformers: Optional[bool] = None,
         **block_kwargs,
     ):
         super().__init__()
@@ -268,36 +173,24 @@ class MultiHeadCrossAttention(nn.Module):
         else:
             self.q_norm = nn.Identity()
             self.k_norm = nn.Identity()
-        self.use_xformers = _xformers_available if use_xformers is None else bool(use_xformers and _xformers_available)
-
-    def set_use_xformers(self, enabled: bool) -> None:
-        """Select the xFormers backend independently for text cross-attention."""
-        self.use_xformers = bool(enabled and _xformers_available)
-
     def forward(self, x, cond, mask=None):
-        # query: img tokens; key/value: condition; mask: if padding tokens
         B, N, C = x.shape
-        first_dim = 1 if self.use_xformers else B
-
         q = self.q_linear(x)
-        kv = self.kv_linear(cond).view(first_dim, -1, 2, C)
+        kv = self.kv_linear(cond).view(B, -1, 2, C)
         k, v = kv.unbind(2)
-        q = self.q_norm(q).view(first_dim, -1, self.num_heads, self.head_dim)
-        k = self.k_norm(k).view(first_dim, -1, self.num_heads, self.head_dim)
-        v = v.view(first_dim, -1, self.num_heads, self.head_dim)
-
-        if self.use_xformers:
-            attn_bias = None
-            if mask is not None:
-                attn_bias = xformers.ops.fmha.BlockDiagonalMask.from_seqlens([N] * B, mask)
-            x = xformers.ops.memory_efficient_attention(q, k, v, p=self.attn_drop.p, attn_bias=attn_bias)
-        else:
-            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-            if mask is not None and mask.ndim == 2:
-                mask = (1 - mask.to(q.dtype)) * -10000.0
-                mask = mask[:, None, None].repeat(1, self.num_heads, 1, 1)
-            x = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False)
-            x = x.transpose(1, 2)
+        q = self.q_norm(q).view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_norm(k).view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        if mask is not None and mask.ndim == 2:
+            mask = (1 - mask.to(q.dtype))[:, None, None, :] * -10000.0
+        x = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=mask,
+            dropout_p=self.attn_drop.p if self.training else 0.0,
+            is_causal=False,
+        ).transpose(1, 2)
 
         x = x.reshape(B, -1, C)
         x = self.proj(x)
@@ -327,7 +220,7 @@ class SwiGLU(nn.Module):
         return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))
 
 
-class GatedLinearAttention(TimmAttention):
+class GatedLinearAttention(Attention):
     """Bidirectional gated linear attention used in non-anchor layers."""
 
     def __init__(
@@ -344,7 +237,7 @@ class GatedLinearAttention(TimmAttention):
         super().__init__(dim, num_heads=num_heads, qkv_bias=False)
         self.heads = num_heads
         self.dim = head_dim
-        self.eps = eps  # Retained for compatibility with the training implementation.
+        self.eps = eps
         if qk_norm:
             self.q_norm = RMSNorm(dim, scale_factor=1.0, eps=norm_eps)
             self.k_norm = RMSNorm(dim, scale_factor=1.0, eps=norm_eps)
@@ -381,8 +274,6 @@ class GatedLinearAttention(TimmAttention):
             v = v.float()
 
         key_value = torch.matmul(v, k_gated.transpose(-1, -2))
-        # The former ReLU-kernel denominator was scalar along ``head_dim`` and
-        # was effectively canceled by the following RMSNorm.
         out = torch.matmul(key_value, q_rotated).to(output_dtype)
         out = self.o_norm(out)
         out = out.reshape(batch, channels, tokens).permute(0, 2, 1)
@@ -390,7 +281,7 @@ class GatedLinearAttention(TimmAttention):
         return self.proj(out)
 
 
-class GatedSoftmaxAttention(TimmAttention):
+class GatedSoftmaxAttention(Attention):
     """Dense anchor attention with RoPE and a learned output gate."""
 
     def __init__(
@@ -510,7 +401,9 @@ class SanaVideo2Block(nn.Module):
                 rotary_emb=rotary_emb,
             )
         if attn_res_sublayer == "mlp":
-            return self.forward_mlp_sublayer(x, y, THW=THW)
+            if t is None:
+                raise ValueError("The MLP sublayer requires a timestep embedding.")
+            return self.forward_mlp_sublayer(x, t, THW=THW)
         if attn_res_sublayer is not None:
             raise ValueError(f"Unknown Attention Residual sublayer: {attn_res_sublayer!r}.")
         if t is None:
