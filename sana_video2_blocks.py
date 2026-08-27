@@ -1,19 +1,3 @@
-# Copyright 2026 NVIDIA CORPORATION & AFFILIATES
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#      http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
-# SPDX-License-Identifier: Apache-2.0
-
 """Production transformer blocks used by Sana-Video 2.0."""
 
 from typing import Optional, Type
@@ -42,16 +26,43 @@ class DropPath(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return drop_path(x, self.drop_prob, self.training, self.scale_by_keep)
 
-def _apply_rope_channel_first(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    """Apply complex RoPE to a ``(B, heads, dim, tokens)`` tensor."""
-    rotated = torch.view_as_complex(hidden_states.permute(0, 1, 3, 2).to(torch.float64).unflatten(3, (-1, 2)))
-    return torch.view_as_real(rotated * freqs).flatten(3, 4).permute(0, 1, 3, 2).type_as(hidden_states)
+def _apply_rope(
+    hidden_states: torch.Tensor,
+    freqs: torch.Tensor,
+) -> torch.Tensor:
+    """
+    对形状为 [B, tokens, heads, dim] 的张量施加 RoPE。
+    """
 
+    # 先换成 [B, heads, tokens, dim]
+    x = hidden_states.transpose(1, 2)
 
-def _apply_rope_token_first(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    """Apply complex RoPE to a ``(B, tokens, heads, dim)`` tensor."""
-    rotated = torch.view_as_complex(hidden_states.transpose(1, 2).to(torch.float64).unflatten(3, (-1, 2)))
-    return torch.view_as_real(rotated * freqs).flatten(3, 4).transpose(1, 2).type_as(hidden_states)
+    # [B, heads, tokens, dim]
+    #       ->
+    # [B, heads, tokens, dim/2, 2]
+    x = x.to(torch.float64).unflatten(
+        3,
+        (-1, 2),
+    )
+
+    # 转换成复数并乘以旋转频率
+    rotated = torch.view_as_complex(x)
+    rotated = rotated * freqs
+
+    # [B, heads, tokens, dim/2]
+    #       ->
+    # [B, heads, tokens, dim/2, 2]
+    x = torch.view_as_real(rotated)
+
+    # [B, heads, tokens, dim]
+    x = x.flatten(3, 4)
+
+    # 恢复 token-first：
+    #
+    # [B, heads, tokens, dim]
+    #       ->
+    # [B, tokens, heads, dim]
+    return x.transpose(1, 2).type_as(hidden_states)
 
 def t2i_modulate(x, shift, scale):
     return x * (1 + scale) + shift
@@ -144,7 +155,6 @@ class RMSNorm(torch.nn.Module):
         weight = self.weight.view(*weight_shape)
         return (weight * self._norm(x.float())).type_as(x)
 
-
 class MultiHeadCrossAttention(nn.Module):
     def __init__(
         self,
@@ -199,7 +209,7 @@ class MultiHeadCrossAttention(nn.Module):
         return x
 
 class SwiGLU(nn.Module):
-    """SwiGLU feed-forward network."""
+    """SwiGLU 前馈网络。"""
 
     def __init__(
         self,
@@ -209,16 +219,48 @@ class SwiGLU(nn.Module):
         bias: bool = True,
     ) -> None:
         super().__init__()
+
+        # 默认中间层宽度是输入维度的 4 倍
         hidden_features = hidden_features or 4 * in_features
         out_features = out_features or in_features
-        self.gate_proj = nn.Linear(in_features, hidden_features, bias=bias)
-        self.up_proj = nn.Linear(in_features, hidden_features, bias=bias)
-        self.down_proj = nn.Linear(hidden_features, out_features, bias=bias)
+
+        # 两条支路：
+        # gate_proj 产生门控分支
+        # up_proj   产生待调制分支
+        self.gate_proj = nn.Linear(
+            in_features,
+            hidden_features,
+            bias=bias,
+        )
+        self.up_proj = nn.Linear(
+            in_features,
+            hidden_features,
+            bias=bias,
+        )
+
+        # 将门控后的 hidden_features 投影回输出维度
+        self.down_proj = nn.Linear(
+            hidden_features,
+            out_features,
+            bias=bias,
+        )
+
         self.act = nn.SiLU()
 
-    def forward(self, x: torch.Tensor, **_: object) -> torch.Tensor:
-        return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))
-
+    def forward(
+        self,
+        x: torch.Tensor,
+        **_: object,
+    ) -> torch.Tensor:
+        # x: [..., in_features]
+        #
+        # gate: SiLU(W_gate x)
+        # up:   W_up x
+        # out:  W_down(gate * up)
+        return self.down_proj(
+            self.act(self.gate_proj(x))
+            * self.up_proj(x)
+        )
 
 class GatedLinearAttention(Attention):
     """Bidirectional gated linear attention used in non-anchor layers."""
@@ -260,11 +302,16 @@ class GatedLinearAttention(Attention):
         output_dtype = q.dtype
 
         q = self.q_norm(q).transpose(-1, -2).reshape(batch, self.heads, self.dim, tokens)
+        q = q.permute(0, 3, 1, 2)
         k = self.k_norm(k).transpose(-1, -2).reshape(batch, self.heads, self.dim, tokens)
+        k = k.permute(0, 3, 1, 2)
         v = v.transpose(-1, -2).reshape(batch, self.heads, self.dim, tokens)
 
-        q_rotated = _apply_rope_channel_first(q, rotary_emb) if rotary_emb is not None else q
-        k_rotated = _apply_rope_channel_first(k, rotary_emb) if rotary_emb is not None else k
+        if rotary_emb is not None:
+            q = _apply_rope(q, rotary_emb)
+            k = _apply_rope(k, rotary_emb)
+        q_rotated = q.permute(0, 2, 3, 1)
+        k_rotated = k.permute(0, 2, 3, 1)
         beta = torch.sigmoid(self.beta_proj(x)).transpose(1, 2).unsqueeze(2)
         k_gated = k_rotated * beta
 
@@ -319,8 +366,8 @@ class GatedSoftmaxAttention(Attention):
         v = v.reshape(batch, tokens, self.heads, self.dim)
 
         if rotary_emb is not None:
-            q = _apply_rope_token_first(q, rotary_emb)
-            k = _apply_rope_token_first(k, rotary_emb)
+            q = _apply_rope(q, rotary_emb)
+            k = _apply_rope(k, rotary_emb)
         if getattr(self, "fp32_attention", False):
             q, k, v = q.float(), k.float(), v.float()
 
