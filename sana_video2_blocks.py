@@ -301,11 +301,9 @@ class GatedLinearAttention(Attention):
         q, k, v = self.qkv(x).reshape(batch, tokens, 3, channels).unbind(2)
         output_dtype = q.dtype
 
-        q = self.q_norm(q).transpose(-1, -2).reshape(batch, self.heads, self.dim, tokens)
-        q = q.permute(0, 3, 1, 2)
-        k = self.k_norm(k).transpose(-1, -2).reshape(batch, self.heads, self.dim, tokens)
-        k = k.permute(0, 3, 1, 2)
-        v = v.transpose(-1, -2).reshape(batch, self.heads, self.dim, tokens)
+        q = self.q_norm(q).reshape(batch, tokens, self.heads, self.dim)
+        k = self.k_norm(k).reshape(batch, tokens, self.heads, self.dim)
+        v = v.reshape(batch, tokens, self.heads, self.dim).permute(0, 2, 3, 1)
 
         if rotary_emb is not None:
             q = _apply_rope(q, rotary_emb)
